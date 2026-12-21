@@ -1,0 +1,206 @@
+'use client';
+import { useEffect, useState, useCallback } from 'react';
+import { supabase } from '../lib/supabase';
+
+const CATS = ['Аналізи', 'Висновки', 'Рецепти', 'Виписки', 'Знімки', 'Інше'];
+const isPdf = (p) => p?.toLowerCase().endsWith('.pdf');
+
+async function shrink(file) {
+  if (!file.type.startsWith('image/')) return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.8));
+    return blob && blob.size < file.size ? new File([blob], 'doc.jpg', { type: 'image/jpeg' }) : file;
+  } catch { return file; }
+}
+
+async function callOcr(id) {
+  const { data: { session } } = await supabase.auth.getSession();
+  const r = await fetch('/api/ocr', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ id }) });
+  const j = await r.json().catch(() => ({}));
+  return r.ok ? { text: j.text } : { error: j.error || 'Помилка розпізнавання' };
+}
+
+export default function Page() {
+  const [user, setUser] = useState(undefined);
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => setUser(data.session?.user ?? null));
+    const { data: l } = supabase.auth.onAuthStateChange((_e, s) => setUser(s?.user ?? null));
+    return () => l.subscription.unsubscribe();
+  }, []);
+  if (user === undefined) return <p className="c">…</p>;
+  return <div className="w">{user ? <Home /> : <Auth />}</div>;
+}
+
+function Auth() {
+  const [mode, setMode] = useState('in'), [email, setEmail] = useState(''), [pw, setPw] = useState(''), [msg, setMsg] = useState('');
+  const go = async () => {
+    setMsg('');
+    const { error, data } = mode === 'in'
+      ? await supabase.auth.signInWithPassword({ email, password: pw })
+      : await supabase.auth.signUp({ email, password: pw });
+    if (error) setMsg(error.message);
+    else if (mode === 'up' && !data.session) setMsg('Перевірте пошту та підтвердіть email, потім увійдіть.');
+  };
+  return (<>
+    <h1>🩺 Сімейна медкартка</h1>
+    <div className="card">
+      <input type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
+      <input type="password" placeholder="Пароль (мін. 6 символів)" value={pw} onChange={(e) => setPw(e.target.value)} />
+      <button onClick={go}>{mode === 'in' ? 'Увійти' : 'Зареєструватись'}</button>
+      <button className="g" onClick={() => setMode(mode === 'in' ? 'up' : 'in')}>{mode === 'in' ? 'Створити акаунт' : 'Вже є акаунт'}</button>
+      {msg && <p className="err">{msg}</p>}
+    </div>
+  </>);
+}
+
+function Home() {
+  const [fam, setFam] = useState(undefined);
+  const load = useCallback(async () => {
+    const { data } = await supabase.from('family_users').select('families(id,name,invite_code)').limit(1);
+    setFam(data?.[0]?.families ?? null);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  if (fam === undefined) return <p className="c">…</p>;
+  return fam ? <Family fam={fam} /> : <Setup onDone={load} />;
+}
+
+function Setup({ onDone }) {
+  const [name, setName] = useState(''), [code, setCode] = useState(''), [err, setErr] = useState('');
+  const run = async (fn, args) => { const { error } = await supabase.rpc(fn, args); error ? setErr(error.message) : onDone(); };
+  return (<>
+    <h1>Родина</h1>
+    <div className="card"><b>Створити нову</b>
+      <input placeholder="Назва (напр. Родина Коваленків)" value={name} onChange={(e) => setName(e.target.value)} />
+      <button onClick={() => name && run('create_family', { fname: name })}>Створити</button></div>
+    <div className="card"><b>Приєднатись за кодом</b>
+      <input placeholder="Код запрошення" value={code} onChange={(e) => setCode(e.target.value.trim())} />
+      <button className="g" onClick={() => code && run('join_family', { code })}>Приєднатись</button></div>
+    {err && <p className="err">{err}</p>}
+    <button className="g" onClick={() => supabase.auth.signOut()}>Вийти</button>
+  </>);
+}
+
+function Family({ fam }) {
+  const [people, setPeople] = useState([]), [pid, setPid] = useState(null), [docs, setDocs] = useState([]);
+  const [cat, setCat] = useState('Усі'), [adding, setAdding] = useState(false), [view, setView] = useState(null), [err, setErr] = useState('');
+  const [q, setQ] = useState(''), [rem, setRem] = useState([]), [busy, setBusy] = useState(false);
+
+  const loadPeople = useCallback(async () => {
+    const { data } = await supabase.from('people').select('*').eq('family_id', fam.id).order('created_at');
+    setPeople(data || []); setPid((p) => p ?? data?.[0]?.id ?? null);
+  }, [fam.id]);
+  const loadDocs = useCallback(async () => {
+    if (!pid) return setDocs([]);
+    const { data } = await supabase.from('documents').select('*').eq('person_id', pid).order('doc_date', { ascending: false, nullsFirst: false }).order('created_at', { ascending: false });
+    const list = data || [];
+    const { data: urls } = list.length ? await supabase.storage.from('docs').createSignedUrls(list.map((d) => d.path), 3600) : { data: [] };
+    setDocs(list.map((d, i) => ({ ...d, url: urls?.[i]?.signedUrl })));
+  }, [pid]);
+  useEffect(() => { loadPeople(); }, [loadPeople]);
+  useEffect(() => { loadDocs(); }, [loadDocs]);
+  const loadRem = useCallback(async () => {
+    const d = new Date(); d.setDate(d.getDate() + 7);
+    const { data } = await supabase.from('documents').select('id,title,person_id,remind_on').eq('family_id', fam.id).not('remind_on', 'is', null).lte('remind_on', d.toISOString().slice(0, 10)).order('remind_on');
+    setRem(data || []);
+  }, [fam.id]);
+  useEffect(() => { loadRem(); }, [loadRem]);
+
+  const addPerson = async () => {
+    const name = prompt('Ім’я члена родини');
+    if (!name) return;
+    const { data, error } = await supabase.from('people').insert({ family_id: fam.id, name }).select().single();
+    if (error) return setErr(error.message);
+    await loadPeople(); setPid(data.id);
+  };
+  const del = async (d) => {
+    if (!confirm('Видалити документ?')) return;
+    await supabase.storage.from('docs').remove([d.path]);
+    await supabase.from('documents').delete().eq('id', d.id);
+    setView(null); loadDocs(); loadRem();
+  };
+  const ocr = async (d) => {
+    setBusy(true); setErr('');
+    const r = await callOcr(d.id);
+    setBusy(false);
+    if (r.error) return setErr(r.error);
+    setView({ ...d, ocr_text: r.text }); loadDocs();
+  };
+  const ql = q.trim().toLowerCase();
+  const shown = docs.filter((d) => (cat === 'Усі' || d.category === cat) && (!ql || `${d.title || ''} ${d.category || ''} ${d.ocr_text || ''}`.toLowerCase().includes(ql)));
+
+  return (<>
+    <h1>🩺 {fam.name}</h1>
+    {rem.length > 0 && <div className="card"><b>⏰ Нагадування</b>{rem.map((r) => (
+      <div key={r.id} className="row" style={{ marginTop: 8 }}>
+        <div style={{ flex: 1 }}><b>{r.title || 'Документ'}</b><div className="mut">{people.find((p) => p.id === r.person_id)?.name} · {r.remind_on}</div></div>
+        <button style={{ width: 'auto', margin: 0 }} onClick={async () => { await supabase.from('documents').update({ remind_on: null }).eq('id', r.id); loadRem(); }}>Готово</button>
+      </div>))}</div>}
+    <div className="chips">
+      {people.map((p) => <button key={p.id} className={p.id === pid ? 'on' : ''} onClick={() => setPid(p.id)}>{p.name}</button>)}
+      <button onClick={addPerson}>＋ Додати</button>
+    </div>
+    {pid && <>
+      <button onClick={() => setAdding(true)}>📷 Додати документ</button>
+      <input placeholder="🔍 Пошук за назвою чи текстом" value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className="chips">{['Усі', ...CATS].map((c) => <button key={c} className={c === cat ? 'on' : ''} onClick={() => setCat(c)}>{c}</button>)}</div>
+      {shown.map((d) => (
+        <div key={d.id} className="card row" onClick={() => setView(d)}>
+          {isPdf(d.path) ? <div className="th">📄</div> : <img src={d.url} alt="" />}
+          <div><b>{d.title || d.category}</b><div className="mut">{d.category} · {d.doc_date || 'без дати'}</div></div>
+        </div>))}
+      {!shown.length && <p className="c">Документів ще немає</p>}
+    </>}
+    {!pid && <p className="c">Додайте першого члена родини</p>}
+    {err && <p className="err">{err}</p>}
+    <div className="card mut">Код запрошення для родини: <b>{fam.invite_code}</b><br />Родичі реєструються й вводять його після входу.</div>
+    <button className="g" onClick={() => supabase.auth.signOut()}>Вийти</button>
+    {adding && <Upload fam={fam} pid={pid} onClose={(ok) => { setAdding(false); ok && (loadDocs(), loadRem()); }} />}
+    {view && (
+      <div className="ov">
+        {isPdf(view.path) ? <iframe src={view.url} /> : <img src={view.url} alt="" />}
+        {view.ocr_text && <pre>{view.ocr_text}</pre>}
+        {err && <p className="err" style={{ background: '#fff', margin: 0 }}>{err}</p>}
+        <button className="g" style={{ background: '#fff' }} disabled={busy} onClick={() => ocr(view)}>{busy ? 'Розпізнаю…' : view.ocr_text ? 'Розпізнати знову' : '🔎 Розпізнати текст'}</button>
+        <a href={view.url} target="_blank" rel="noreferrer"><button className="g" style={{ background: '#fff' }}>Відкрити окремо</button></a>
+        <button className="d" onClick={() => del(view)}>Видалити</button>
+        <button onClick={() => setView(null)}>Закрити</button>
+      </div>)}
+  </>);
+}
+
+function Upload({ fam, pid, onClose }) {
+  const [file, setFile] = useState(null), [title, setTitle] = useState(''), [category, setCat] = useState(CATS[0]), [remind, setRemind] = useState(''), [ocrOn, setOcrOn] = useState(true);
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10)), [busy, setBusy] = useState(false), [err, setErr] = useState('');
+  const save = async () => {
+    if (!file) return setErr('Оберіть файл');
+    setBusy(true);
+    const f = await shrink(file);
+    const ext = (f.name.split('.').pop() || 'jpg').toLowerCase();
+    const path = `${fam.id}/${crypto.randomUUID()}.${ext}`;
+    const up = await supabase.storage.from('docs').upload(path, f, { contentType: f.type });
+    if (up.error) { setBusy(false); return setErr(up.error.message); }
+    const { data: row, error } = await supabase.from('documents').insert({ family_id: fam.id, person_id: pid, title, category, doc_date: date || null, remind_on: remind || null, path }).select('id').single();
+    if (error) { setBusy(false); return setErr(error.message); }
+    if (ocrOn) await callOcr(row.id);
+    setBusy(false); onClose(true);
+  };
+  return (
+    <div className="ov" style={{ background: 'var(--bg)', overflow: 'auto' }}>
+      <h1>Новий документ</h1>
+      <input type="file" accept="image/*,application/pdf" onChange={(e) => setFile(e.target.files[0])} />
+      <input placeholder="Назва (напр. Загальний аналіз крові)" value={title} onChange={(e) => setTitle(e.target.value)} />
+      <select value={category} onChange={(e) => setCat(e.target.value)}>{CATS.map((c) => <option key={c}>{c}</option>)}</select>
+      <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+      <div className="mut">Нагадати (необов’язково, напр. повторний візит)</div>
+      <input type="date" value={remind} onChange={(e) => setRemind(e.target.value)} />
+      <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={ocrOn} onChange={(e) => setOcrOn(e.target.checked)} />Розпізнати текст (Claude)</label>
+      {err && <p className="err">{err}</p>}
+      <button disabled={busy} onClick={save}>{busy ? 'Завантаження…' : 'Зберегти'}</button>
+      <button className="g" onClick={() => onClose(false)}>Скасувати</button>
+    </div>);
+}
