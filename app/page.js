@@ -1,3 +1,4 @@
+
 'use client';
 import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
@@ -25,35 +26,49 @@ async function callOcr(id) {
   return r.ok ? { text: j.text } : { error: j.error || 'Помилка розпізнавання' };
 }
 
+const toast = (t) => window.dispatchEvent(new CustomEvent('toast', { detail: t }));
+
 export default function Page() {
-  const [user, setUser] = useState(undefined);
+  const [user, setUser] = useState(undefined), [t, setT] = useState('');
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => setUser(data.session?.user ?? null));
     const { data: l } = supabase.auth.onAuthStateChange((_e, s) => setUser(s?.user ?? null));
     return () => l.subscription.unsubscribe();
   }, []);
+  useEffect(() => {
+    let id;
+    const h = (e) => { setT(e.detail); clearTimeout(id); id = setTimeout(() => setT(''), 3000); };
+    window.addEventListener('toast', h);
+    return () => { window.removeEventListener('toast', h); clearTimeout(id); };
+  }, []);
   if (user === undefined) return <p className="c">…</p>;
-  return <div className="w">{user ? <Home /> : <Auth />}</div>;
+  return <div className="w">{user ? <Home /> : <Auth />}{t && <div className="toast">{t}</div>}</div>;
 }
 
 function Auth() {
-  const [mode, setMode] = useState('in'), [email, setEmail] = useState(''), [pw, setPw] = useState(''), [msg, setMsg] = useState('');
+  const [mode, setMode] = useState('in'), [email, setEmail] = useState(''), [pw, setPw] = useState('');
+  const [show, setShow] = useState(false), [msg, setMsg] = useState(''), [ok, setOk] = useState(false), [busy, setBusy] = useState(false);
   const go = async () => {
-    setMsg('');
+    setMsg(''); setOk(false); setBusy(true);
     const { error, data } = mode === 'in'
       ? await supabase.auth.signInWithPassword({ email, password: pw })
       : await supabase.auth.signUp({ email, password: pw });
-    if (error) setMsg(error.message);
-    else if (mode === 'up' && !data.session) setMsg('Перевірте пошту та підтвердіть email, потім увійдіть.');
+    setBusy(false);
+    if (error) return setMsg(error.message);
+    if (mode === 'up' && !data.session) { setOk(true); return setMsg('✅ Акаунт створено. Перевірте пошту, підтвердіть email і увійдіть.'); }
+    toast(mode === 'in' ? '✅ Вхід виконано' : '✅ Акаунт створено, ви увійшли');
   };
   return (<>
     <h1>🩺 Сімейна медкартка</h1>
     <div className="card">
       <input type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
-      <input type="password" placeholder="Пароль (мін. 6 символів)" value={pw} onChange={(e) => setPw(e.target.value)} />
-      <button onClick={go}>{mode === 'in' ? 'Увійти' : 'Зареєструватись'}</button>
-      <button className="g" onClick={() => setMode(mode === 'in' ? 'up' : 'in')}>{mode === 'in' ? 'Створити акаунт' : 'Вже є акаунт'}</button>
-      {msg && <p className="err">{msg}</p>}
+      <div className="pw">
+        <input type={show ? 'text' : 'password'} placeholder="Пароль (мін. 6 символів)" value={pw} onChange={(e) => setPw(e.target.value)} />
+        <button type="button" className="eye" aria-label="Показати пароль" onClick={() => setShow(!show)}>{show ? '🙈' : '👁️'}</button>
+      </div>
+      <button disabled={busy} onClick={go}>{busy ? 'Зачекайте…' : mode === 'in' ? 'Увійти' : 'Зареєструватись'}</button>
+      <button className="g" onClick={() => { setMode(mode === 'in' ? 'up' : 'in'); setMsg(''); }}>{mode === 'in' ? 'Створити акаунт' : 'Вже є акаунт'}</button>
+      {msg && <p className={ok ? 'okm' : 'err'}>{msg}</p>}
     </div>
   </>);
 }
@@ -61,8 +76,10 @@ function Auth() {
 function Home() {
   const [fam, setFam] = useState(undefined);
   const load = useCallback(async () => {
-    const { data } = await supabase.from('family_users').select('families(id,name,invite_code)').limit(1);
-    setFam(data?.[0]?.families ?? null);
+    const { data, error } = await supabase.from('family_users').select('families(id,name,invite_code)').limit(1);
+    const f = data?.[0]?.families ?? null;
+    setFam(f);
+    return { fam: f, error: error?.message };
   }, []);
   useEffect(() => { load(); }, [load]);
   if (fam === undefined) return <p className="c">…</p>;
@@ -70,16 +87,25 @@ function Home() {
 }
 
 function Setup({ onDone }) {
-  const [name, setName] = useState(''), [code, setCode] = useState(''), [err, setErr] = useState('');
-  const run = async (fn, args) => { const { error } = await supabase.rpc(fn, args); error ? setErr(error.message) : onDone(); };
+  const [name, setName] = useState(''), [code, setCode] = useState(''), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
+  const run = async (fn, args, okMsg) => {
+    setErr(''); setBusy(true);
+    const { data, error } = await supabase.rpc(fn, args);
+    if (error) { setBusy(false); return setErr('Помилка: ' + error.message); }
+    const r = await onDone();
+    setBusy(false);
+    if (r.error) return setErr('Не вдалося завантажити родину: ' + r.error);
+    if (!r.fam) return setErr('Родину створено (id ' + data + '), але вона не відображається. Надішліть цей текст розробнику.');
+    toast(okMsg);
+  };
   return (<>
     <h1>Родина</h1>
     <div className="card"><b>Створити нову</b>
       <input placeholder="Назва (напр. Родина Коваленків)" value={name} onChange={(e) => setName(e.target.value)} />
-      <button onClick={() => name && run('create_family', { fname: name })}>Створити</button></div>
+      <button disabled={busy} onClick={() => name.trim() ? run('create_family', { fname: name.trim() }, '✅ Родину створено') : setErr('Введіть назву родини')}>{busy ? 'Зачекайте…' : 'Створити'}</button></div>
     <div className="card"><b>Приєднатись за кодом</b>
       <input placeholder="Код запрошення" value={code} onChange={(e) => setCode(e.target.value.trim())} />
-      <button className="g" onClick={() => code && run('join_family', { code })}>Приєднатись</button></div>
+      <button className="g" disabled={busy} onClick={() => code ? run('join_family', { code }, '✅ Ви приєднались до родини') : setErr('Введіть код запрошення')}>Приєднатись</button></div>
     {err && <p className="err">{err}</p>}
     <button className="g" onClick={() => supabase.auth.signOut()}>Вийти</button>
   </>);
@@ -115,7 +141,7 @@ function Family({ fam }) {
     if (!name) return;
     const { data, error } = await supabase.from('people').insert({ family_id: fam.id, name }).select().single();
     if (error) return setErr(error.message);
-    await loadPeople(); setPid(data.id);
+    await loadPeople(); setPid(data.id); toast('✅ Людину додано');
   };
   const del = async (d) => {
     if (!confirm('Видалити документ?')) return;
@@ -187,7 +213,7 @@ function Upload({ fam, pid, onClose }) {
     const { data: row, error } = await supabase.from('documents').insert({ family_id: fam.id, person_id: pid, title, category, doc_date: date || null, remind_on: remind || null, path }).select('id').single();
     if (error) { setBusy(false); return setErr(error.message); }
     if (ocrOn) await callOcr(row.id);
-    setBusy(false); onClose(true);
+    setBusy(false); toast('✅ Документ збережено'); onClose(true);
   };
   return (
     <div className="ov" style={{ background: 'var(--bg)', overflow: 'auto' }}>
