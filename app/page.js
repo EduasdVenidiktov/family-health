@@ -1,4 +1,3 @@
-
 'use client';
 import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
@@ -114,7 +113,7 @@ function Setup({ onDone }) {
 function Family({ fam }) {
   const [people, setPeople] = useState([]), [pid, setPid] = useState(null), [docs, setDocs] = useState([]);
   const [cat, setCat] = useState('Усі'), [adding, setAdding] = useState(false), [view, setView] = useState(null), [err, setErr] = useState('');
-  const [q, setQ] = useState(''), [rem, setRem] = useState([]), [busy, setBusy] = useState(false);
+  const [pf, setPf] = useState(null), [q, setQ] = useState(''), [rem, setRem] = useState([]), [busy, setBusy] = useState(false);
 
   const loadPeople = useCallback(async () => {
     const { data } = await supabase.from('people').select('*').eq('family_id', fam.id).order('created_at');
@@ -136,13 +135,8 @@ function Family({ fam }) {
   }, [fam.id]);
   useEffect(() => { loadRem(); }, [loadRem]);
 
-  const addPerson = async () => {
-    const name = prompt('Ім’я члена родини');
-    if (!name) return;
-    const { data, error } = await supabase.from('people').insert({ family_id: fam.id, name }).select().single();
-    if (error) return setErr(error.message);
-    await loadPeople(); setPid(data.id); toast('✅ Людину додано');
-  };
+  const addPerson = () => setPf('new');
+  const cur = people.find((p) => p.id === pid);
   const del = async (d) => {
     if (!confirm('Видалити документ?')) return;
     await supabase.storage.from('docs').remove([d.path]);
@@ -170,6 +164,10 @@ function Family({ fam }) {
       {people.map((p) => <button key={p.id} className={p.id === pid ? 'on' : ''} onClick={() => setPid(p.id)}>{p.name}</button>)}
       <button onClick={addPerson}>＋ Додати</button>
     </div>
+    {cur && <div className="card row" onClick={() => setPf(cur.id)}>
+      <div className="th">👤</div>
+      <div><b>{cur.name}</b><div className="mut">{[ageText(cur.birth_date), SEX[cur.sex]].filter(Boolean).join(' · ') || 'Додайте дату народження, стать, зріст і вагу'}</div></div>
+    </div>}
     {pid && <>
       <button onClick={() => setAdding(true)}>📷 Додати документ</button>
       <input placeholder="🔍 Пошук за назвою чи текстом" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -185,6 +183,7 @@ function Family({ fam }) {
     {err && <p className="err">{err}</p>}
     <div className="card mut">Код запрошення для родини: <b>{fam.invite_code}</b><br />Родичі реєструються й вводять його після входу.</div>
     <button className="g" onClick={() => supabase.auth.signOut()}>Вийти</button>
+    {pf && <Profile fam={fam} person={pf === 'new' ? null : people.find((p) => p.id === pf)} onClose={async (id) => { setPf(null); if (id) { await loadPeople(); setPid(id); } }} />}
     {adding && <Upload fam={fam} pid={pid} onClose={(ok) => { setAdding(false); ok && (loadDocs(), loadRem()); }} />}
     {view && (
       <div className="ov">
@@ -197,6 +196,88 @@ function Family({ fam }) {
         <button onClick={() => setView(null)}>Закрити</button>
       </div>)}
   </>);
+}
+
+const SEX = { m: 'чол.', f: 'жін.' };
+function ageText(bd) {
+  if (!bd) return '';
+  const b = new Date(bd), n = new Date();
+  let m = (n.getFullYear() - b.getFullYear()) * 12 + n.getMonth() - b.getMonth();
+  if (n.getDate() < b.getDate()) m--;
+  if (m < 0) return '';
+  if (m < 12) return `${m} міс.`;
+  const y = Math.floor(m / 12);
+  return y < 3 ? `${y} р. ${m % 12} міс.` : `${y} р.`;
+}
+const today = () => new Date().toISOString().slice(0, 10);
+const num = (v) => (v === '' ? null : Number(String(v).replace(',', '.')));
+
+function Profile({ fam, person, onClose }) {
+  const isNew = !person;
+  const [name, setName] = useState(person?.name || ''), [birth, setBirth] = useState(person?.birth_date || ''), [sex, setSex] = useState(person?.sex || '');
+  const [h, setH] = useState(''), [w, setW] = useState(''), [hd, setHd] = useState(''), [md, setMd] = useState(today());
+  const [ms, setMs] = useState([]), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
+  const loadMs = useCallback(async () => {
+    if (!person) return;
+    const { data } = await supabase.from('measurements').select('*').eq('person_id', person.id).order('measured_on', { ascending: false }).order('created_at', { ascending: false });
+    setMs(data || []);
+  }, [person]);
+  useEffect(() => { loadMs(); }, [loadMs]);
+
+  const addMs = async (pid) => {
+    const row = { family_id: fam.id, person_id: pid, measured_on: md || today(), height_cm: num(h), weight_kg: num(w), head_cm: num(hd) };
+    if (row.height_cm == null && row.weight_kg == null && row.head_cm == null) return null;
+    if ((row.height_cm != null && (row.height_cm < 20 || row.height_cm > 250)) || (row.weight_kg != null && (row.weight_kg < 0.5 || row.weight_kg > 400)) || (row.head_cm != null && (row.head_cm < 20 || row.head_cm > 70)))
+      return { message: 'Перевірте виміри: зріст 20–250 см, вага 0.5–400 кг, голова 20–70 см' };
+    const { error } = await supabase.from('measurements').insert(row);
+    return error;
+  };
+  const save = async () => {
+    if (!name.trim()) return setErr('Введіть ім’я');
+    setBusy(true); setErr('');
+    const f = { name: name.trim(), birth_date: birth || null, sex: sex || null };
+    let pid = person?.id;
+    if (isNew) {
+      const { data, error } = await supabase.from('people').insert({ ...f, family_id: fam.id }).select('id').single();
+      if (error) { setBusy(false); return setErr(error.message); }
+      pid = data.id;
+    } else {
+      const { error } = await supabase.from('people').update(f).eq('id', pid);
+      if (error) { setBusy(false); return setErr(error.message); }
+    }
+    const e2 = await addMs(pid);
+    setBusy(false);
+    if (e2) return setErr(e2.message);
+    toast('✅ Збережено'); onClose(pid);
+  };
+  const delMs = async (id) => { if (confirm('Видалити вимір?')) { await supabase.from('measurements').delete().eq('id', id); loadMs(); } };
+  const adult = birth && new Date().getFullYear() - new Date(birth).getFullYear() >= 18;
+  const line = (m) => [m.height_cm && `${m.height_cm} см`, m.weight_kg && `${m.weight_kg} кг`, m.head_cm && `гол. ${m.head_cm} см`, adult && m.height_cm && m.weight_kg && `ІМТ ${(m.weight_kg / (m.height_cm / 100) ** 2).toFixed(1)}`].filter(Boolean).join(' · ');
+
+  return (
+    <div className="ov" style={{ background: 'var(--bg)', overflow: 'auto' }}>
+      <h1>{isNew ? 'Нова людина' : 'Профіль'}</h1>
+      <input placeholder="Ім’я" value={name} onChange={(e) => setName(e.target.value)} />
+      <div className="mut">Дата народження</div>
+      <input type="date" value={birth} onChange={(e) => setBirth(e.target.value)} />
+      <select value={sex} onChange={(e) => setSex(e.target.value)}>
+        <option value="">Стать не вказана</option><option value="m">Чоловіча</option><option value="f">Жіноча</option>
+      </select>
+      <div className="mut">Нові виміри (необов’язково){birth ? ` · вік ${ageText(birth)}` : ''}</div>
+      <input type="date" value={md} onChange={(e) => setMd(e.target.value)} />
+      <div className="g3">
+        <input type="number" inputMode="decimal" step="0.1" placeholder="Зріст, см" value={h} onChange={(e) => setH(e.target.value)} />
+        <input type="number" inputMode="decimal" step="0.1" placeholder="Вага, кг" value={w} onChange={(e) => setW(e.target.value)} />
+        <input type="number" inputMode="decimal" step="0.1" placeholder="Голова, см" value={hd} onChange={(e) => setHd(e.target.value)} />
+      </div>
+      {err && <p className="err">{err}</p>}
+      <button disabled={busy} onClick={save}>{busy ? 'Зачекайте…' : 'Зберегти'}</button>
+      <button className="g" onClick={() => onClose()}>Закрити</button>
+      {ms.length > 0 && <><div className="mut">Історія вимірів</div>
+        {ms.map((m) => (
+          <div key={m.id} className="card row"><div style={{ flex: 1 }}><b>{new Date(m.measured_on).toLocaleDateString('uk-UA')}</b><div className="mut">{line(m)}</div></div>
+            <button className="g" style={{ width: 'auto', margin: 0, padding: '6px 12px' }} onClick={() => delMs(m.id)}>✕</button></div>))}</>}
+    </div>);
 }
 
 function Upload({ fam, pid, onClose }) {
