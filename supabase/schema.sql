@@ -31,3 +31,45 @@ create policy "docs files" on storage.objects for all to authenticated
   using (bucket_id='docs' and is_member(((storage.foldername(name))[1])::uuid))
   with check (bucket_id='docs' and is_member(((storage.foldername(name))[1])::uuid));
 alter table documents add column if not exists ocr_text text, add column if not exists remind_on date;
+alter table people add column if not exists birth_date date, add column if not exists sex text;
+create table if not exists measurements(
+  id uuid primary key default gen_random_uuid(),
+  family_id uuid not null references families on delete cascade,
+  person_id uuid not null references people on delete cascade,
+  measured_on date not null default current_date,
+  height_cm numeric, weight_kg numeric, head_cm numeric,
+  created_at timestamptz default now());
+alter table measurements enable row level security;
+drop policy if exists "meas all" on measurements;
+create policy "meas all" on measurements for all using (is_member(family_id)) with check (is_member(family_id));
+grant select, insert, update, delete on measurements to authenticated;
+create table if not exists lab_results(
+  id uuid primary key default gen_random_uuid(),
+  family_id uuid not null references families on delete cascade,
+  person_id uuid not null references people on delete cascade,
+  document_id uuid references documents on delete cascade,
+  test_date date, name text not null, key text,
+  value numeric, value_text text, unit text, ref_low numeric, ref_high numeric, ref_text text,
+  created_at timestamptz default now());
+create index if not exists lab_person_key on lab_results(person_id, key, test_date);
+alter table lab_results enable row level security;
+drop policy if exists "lab all" on lab_results;
+create policy "lab all" on lab_results for all using (is_member(family_id)) with check (is_member(family_id));
+grant select, insert, update, delete on lab_results to authenticated;
+alter table documents add column if not exists organ text, add column if not exists doctor text, add column if not exists clinic text;
+alter table people add column if not exists avatar_path text;
+create table if not exists conditions(
+  id uuid primary key default gen_random_uuid(),
+  family_id uuid not null references families on delete cascade,
+  person_id uuid not null references people on delete cascade,
+  name text not null, since_year int, created_at timestamptz default now());
+create table if not exists vitals(
+  id uuid primary key default gen_random_uuid(),
+  family_id uuid not null references families on delete cascade,
+  person_id uuid not null references people on delete cascade,
+  measured_at timestamptz default now(), sys int, dia int, pulse int, temp_c numeric, glucose numeric);
+alter table conditions enable row level security; alter table vitals enable row level security;
+drop policy if exists "cond all" on conditions; drop policy if exists "vit all" on vitals;
+create policy "cond all" on conditions for all using (is_member(family_id)) with check (is_member(family_id));
+create policy "vit all" on vitals for all using (is_member(family_id)) with check (is_member(family_id));
+grant select, insert, update, delete on conditions, vitals to authenticated;
