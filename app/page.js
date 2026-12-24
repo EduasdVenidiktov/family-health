@@ -295,7 +295,7 @@ function Family({ fam }) {
     {pf && <Profile fam={fam} person={pf === 'new' ? null : people.find((p) => p.id === pf)} onClose={async (id) => { setPf(null); if (id) { await loadPeople(); setPid(id); } }} />}
     {vp && cur && <Vitals fam={fam} person={cur} onClose={() => setVp(null)} />}
     {edit && <EditDoc d={edit} onClose={(ok) => { setEdit(null); if (ok) { setView(null); loadDocs(); } }} />}
-    {adding && <Upload fam={fam} pid={pid} person={cur} onClose={(ok) => { setAdding(false); ok && (loadDocs(), loadRem()); }} />}
+    {adding && <Upload fam={fam} pid={pid} person={cur} onRefresh={() => { loadDocs(); loadRem(); }} onClose={(ok) => { setAdding(false); ok && (loadDocs(), loadRem()); }} />}
     {view && (
       <div className="ov">
         {isPdf(view.path) ? <iframe src={view.url} /> : <img src={view.url} alt="" />}
@@ -603,46 +603,64 @@ function Profile({ fam, person, onClose }) {
     </div>);
 }
 
-function Upload({ fam, pid, person, onClose }) {
-  const [file, setFile] = useState(null), [title, setTitle] = useState(''), [category, setCat] = useState('Авто'), [remind, setRemind] = useState(''), [ocrOn, setOcrOn] = useState(true), [preview, setPreview] = useState(true), [prog, setProg] = useState('');
+function Upload({ fam, pid, person, onClose, onRefresh }) {
+  const [files, setFiles] = useState([]), [title, setTitle] = useState(''), [category, setCat] = useState('Авто'), [remind, setRemind] = useState(''), [ocrOn, setOcrOn] = useState(true), [preview, setPreview] = useState(true), [prog, setProg] = useState('');
   const [date, setDate] = useState(''), [busy, setBusy] = useState(false), [err, setErr] = useState('');
-  const save = async () => {
-    if (!file) return setErr('Оберіть файл');
-    if (/heic|heif/i.test(file.type + file.name)) return setErr('Формат HEIC не підтримується. Зробіть знімок у JPEG або PDF.');
-    setBusy(true);
+
+  const one = async (file, i, n) => {
+    const tag = n > 1 ? `Файл ${i + 1} з ${n}: ` : '';
+    setProg(tag + 'підготовка…');
     const f = await shrink(file);
     const ext = (f.name.split('.').pop() || 'jpg').toLowerCase();
     const path = `${fam.id}/${crypto.randomUUID()}.${ext}.enc`;
     const up = await supabase.storage.from('docs').upload(path, await encryptBlob(vault.key, f), { contentType: 'application/octet-stream' });
-    if (up.error) { setBusy(false); return setErr(up.error.message); }
+    if (up.error) throw up.error;
     if (f.type.startsWith('image/')) {
       const tb = await shrink(file, 220);
       await supabase.storage.from('docs').upload(path + '.t', await encryptBlob(vault.key, tb), { contentType: 'application/octet-stream' });
     }
-    const { data: row, error } = await supabase.from('documents').insert({ family_id: fam.id, person_id: pid, title, category, doc_date: date || null, remind_on: remind || null, path, enc: true }).select('id').single();
-    if (error) { setBusy(false); return setErr(error.message); }
+    const { data: row, error } = await supabase.from('documents').insert({ family_id: fam.id, person_id: pid, title: n === 1 ? title : '', category, doc_date: date || null, remind_on: remind || null, path, enc: true }).select('id').single();
+    if (error) throw error;
     let c = { error: 'Розпізнавання вимкнено' };
-    if (ocrOn) c = await processBlob(f, row.id, person, { preview, onProgress: setProg });
+    if (ocrOn) c = await processBlob(f, row.id, person, { preview, onProgress: (m) => setProg(tag + m) });
     if (c.error) {
-      if (ocrOn) toast('⚠️ ' + c.error);
+      if (ocrOn) toast(`⚠️ ${file.name}: ${c.error}`);
       if (category === 'Авто') await supabase.from('documents').update({ category: 'Інше' }).eq('id', row.id);
     }
-    setBusy(false); toast('✅ Документ збережено'); onClose(true);
   };
+
+  const save = async () => {
+    if (!files.length) return setErr('Оберіть файли');
+    if (files.length > 20) return setErr('Не більше 20 файлів за раз');
+    const bad = files.filter((x) => /heic|heif/i.test(x.type + x.name));
+    if (bad.length) return setErr(`Формат HEIC не підтримується: ${bad.map((x) => x.name).join(', ')}. Зробіть знімок у JPEG або PDF.`);
+    setBusy(true); setErr('');
+    const failed = [];
+    for (let i = 0; i < files.length; i++) {
+      try { await one(files[i], i, files.length); } catch (e) { failed.push(files[i]); toast(`⚠️ ${files[i].name}: ${e.message || 'помилка'}`); }
+    }
+    setBusy(false); setProg('');
+    const ok = files.length - failed.length;
+    if (!failed.length) { toast(ok > 1 ? `✅ Збережено документів: ${ok}` : '✅ Документ збережено'); return onClose(true); }
+    onRefresh?.(); setFiles(failed);
+    setErr(`Не вдалося зберегти ${failed.length} з ${ok + failed.length}: ${failed.map((x) => x.name).join(', ')}. Спробуйте ще раз.`);
+  };
+
   return (
     <div className="ov" style={{ background: 'var(--bg)', overflow: 'auto' }}>
-      <h1>Новий документ</h1>
-      <input type="file" accept="image/*,application/pdf" onChange={(e) => setFile(e.target.files[0])} />
-      <input placeholder="Назва (напр. Загальний аналіз крові)" value={title} onChange={(e) => setTitle(e.target.value)} />
+      <h1>Нові документи</h1>
+      <input type="file" multiple accept="image/*,application/pdf" onChange={(e) => setFiles(Array.from(e.target.files))} />
+      {files.length > 0 && <div className="mut" style={{ marginBottom: 8 }}>Обрано файлів: {files.length}{files.length > 1 && ' (кожен стане окремим документом)'}</div>}
+      <input placeholder={files.length > 1 ? 'Назву для кожного визначить ШІ' : 'Назва (напр. Загальний аналіз крові)'} disabled={files.length > 1} value={title} onChange={(e) => setTitle(e.target.value)} />
       <select value={category} onChange={(e) => setCat(e.target.value)}><option value="Авто">🤖 Визначити автоматично</option>{CATS.map((c) => <option key={c}>{c}</option>)}</select>
       <div className="mut">Дата документа (якщо порожньо, ШІ визначить сам)</div>
       <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
       <div className="mut">Нагадати (необов’язково, напр. повторний візит)</div>
       <input type="date" value={remind} onChange={(e) => setRemind(e.target.value)} />
       <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={ocrOn} onChange={(e) => setOcrOn(e.target.checked)} />Розпізнати на пристрої й проаналізувати (Gemini, без особистих даних)</label>
-      <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={preview} onChange={(e) => setPreview(e.target.checked)} />Показати текст перед відправкою в Google</label>
+      <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={preview} onChange={(e) => setPreview(e.target.checked)} />Показати текст перед відправкою в Google (для кожного файлу)</label>
       {err && <p className="err">{err}</p>}
-      <button disabled={busy} onClick={save}>{busy ? (prog || 'Завантаження…') : 'Зберегти'}</button>
-      <button className="g" onClick={() => onClose(false)}>Скасувати</button>
+      <button disabled={busy} onClick={save}>{busy ? (prog || 'Завантаження…') : files.length > 1 ? `Зберегти ${files.length} файлів` : 'Зберегти'}</button>
+      <button className="g" disabled={busy} onClick={() => onClose(false)}>Скасувати</button>
     </div>);
 }
