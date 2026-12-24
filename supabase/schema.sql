@@ -73,3 +73,7 @@ drop policy if exists "cond all" on conditions; drop policy if exists "vit all" 
 create policy "cond all" on conditions for all using (is_member(family_id)) with check (is_member(family_id));
 create policy "vit all" on vitals for all using (is_member(family_id)) with check (is_member(family_id));
 grant select, insert, update, delete on conditions, vitals to authenticated;
+alter table families add column if not exists enc_salt text, add column if not exists enc_check text;
+alter table documents add column if not exists enc boolean not null default false;
+drop policy if exists "fam upd" on families;
+create policy "fam upd" on families for update using (is_member(id)) with check (is_member(id));
