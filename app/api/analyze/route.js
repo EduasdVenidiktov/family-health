@@ -6,9 +6,10 @@ const CATS = ['Аналізи', 'Висновки', 'Рецепти', 'Випи�
 const ORGANS = ['Серце і судини', 'Легені', 'Шлунок і кишечник', 'Печінка і підшлункова', 'Нирки і сечовивідні шляхи', 'Щитоподібна та ендокринна', 'Кістки, суглоби, хребет', 'Нервова система', 'Очі', 'ЛОР', 'Шкіра', 'Гінекологія / урологія', 'Кров', 'Зуби', 'Загальне'];
 const s = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 200) : null);
 const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const MEALS = ['до їжі', 'під час їжі', 'після їжі'];
 const PROMPT = `Нижче анонімізований текст медичного документа, отриманий розпізнаванням фото (можливі помилки). Поверни ТІЛЬКИ JSON без пояснень такої форми:
-{"category": одне з [${CATS.join(' | ')}], "organ": одне з [${ORGANS.join(' | ')}] або null, "title": коротка назва або null, "doc_date": "YYYY-MM-DD" або null, "doctor": "Прізвище І.Б." або null, "clinic": назва закладу або null, "results": [{"name": стандартна українська назва показника, "key": латинський код малими літерами, "value": число або null, "value_text": рядок або null, "unit": рядок або null, "ref_low": число або null, "ref_high": число або null}]}
-Правила: "results" заповнюй лише для лабораторних аналізів, інакше []. Значення, одиниці й референси копіюй точно, десяткову кому заміни на крапку. Нічого не вигадуй; якщо не впевнений, category = "Інше", а решту став null. Мітки у квадратних дужках ([ПАЦІЄНТ], [ПІБ], [ДАТА_НАР] тощо) означають вилучені особисті дані, ігноруй їх.`;
+{"category": одне з [${CATS.join(' | ')}], "organ": одне з [${ORGANS.join(' | ')}] або null, "title": коротка назва або null, "doc_date": "YYYY-MM-DD" або null, "doctor": "Прізвище І.Б." або null, "clinic": назва закладу або null, "results": [{"name": стандартна українська назва показника, "key": латинський код малими літерами, "value": число або null, "value_text": рядок або null, "unit": рядок або null, "ref_low": число або null, "ref_high": число або null}], "medications": [{"name": торгова назва, "substance": діюча речовина (МНН) українською або null, "dose": "дозування одиниці, напр. 50 мкг" або null, "per_day": число прийомів на добу або null, "meal": "до їжі" | "під час їжі" | "після їжі" | null, "days": кількість днів або null, "note": коротка примітка або null}]}
+Правила: "medications" заповнюй лише ліками, призначеними лікарем у цьому документі (рецепт, висновок, виписка), інакше []. "results" заповнюй лише для лабораторних аналізів, інакше []. Значення, одиниці й референси копіюй точно, десяткову кому заміни на крапку. Нічого не вигадуй; якщо не впевнений, category = "Інше", а решту став null. Мітки у квадратних дужках ([ПАЦІЄНТ], [ПІБ], [ДАТА_НАР] тощо) означають вилучені особисті дані, ігноруй їх.`;
 
 export async function POST(req) {
   const token = (req.headers.get('authorization') || '').replace('Bearer ', '');
@@ -56,5 +57,18 @@ export async function POST(req) {
     await sb.from('lab_results').delete().eq('document_id', id);
     if (rows.length) { const ins = await sb.from('lab_results').insert(rows); if (!ins.error) count = rows.length; }
   }
-  return Response.json({ category: cat, count });
+  let meds = 0;
+  if (['Рецепти', 'Висновки', 'Виписки'].includes(cat) && Array.isArray(out.medications)) {
+    const rows = out.medications.filter((x) => s(x?.name)).slice(0, 30).map((x) => ({
+      family_id: doc.family_id, person_id: doc.person_id, document_id: doc.id, kind: 'rx',
+      name: s(x.name), substance: s(x.substance), dose: s(x.dose),
+      per_day: Number.isInteger(x.per_day) && x.per_day > 0 && x.per_day <= 12 ? x.per_day : null,
+      meal: MEALS.includes(x.meal) ? x.meal : null,
+      days: Number.isInteger(x.days) && x.days > 0 && x.days <= 3650 ? x.days : null,
+      start_date: upd.doc_date || doc.doc_date || null, doctor: upd.doctor || doc.doctor || null, note: s(x.note),
+    }));
+    await sb.from('meds').delete().eq('document_id', id).eq('kind', 'rx');
+    if (rows.length) { const ins = await sb.from('meds').insert(rows); if (!ins.error) meds = rows.length; }
+  }
+  return Response.json({ category: cat, count, meds });
 }

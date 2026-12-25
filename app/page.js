@@ -2,6 +2,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import { anonymize } from '../lib/anonymize';
+import { MEALS, compareMeds, leftText, medLine } from '../lib/meds';
 import { deriveKey, newSalt, makeCheck, verifyCheck, encryptBlob, decryptBlob, saveKey, loadKey, forgetKey } from '../lib/crypto';
 
 const CATS = ['Аналізи', 'Висновки', 'Рецепти', 'Виписки', 'Рентген', 'УЗД/КТ/МРТ', 'Інше'];
@@ -239,7 +240,7 @@ function Family({ fam }) {
     const r = await processBlob(blob, d.id, people.find((p) => p.id === d.person_id), { preview: true, onProgress: setProg });
     setBusy(false); setProg('');
     if (r.error) return setErr(r.error);
-    toast('✅ Документ проаналізовано'); setView(null); loadDocs();
+    toast(r.meds ? `✅ Проаналізовано, призначень ліків: ${r.meds}` : '✅ Документ проаналізовано'); setView(null); loadDocs();
   };
   const ql = q.trim().toLowerCase();
   const catEff = tab === 'xray' ? 'Рентген' : cat;
@@ -268,8 +269,10 @@ function Family({ fam }) {
       <button className={tab === 'docs' ? 'on' : ''} onClick={() => setTab('docs')}>📄 Документи</button>
       <button className={tab === 'labs' ? 'on' : ''} onClick={() => setTab('labs')}>🧪 Показники</button>
       <button className={tab === 'xray' ? 'on' : ''} onClick={() => setTab('xray')}>🩻 Рентген</button>
+      <button className={tab === 'meds' ? 'on' : ''} onClick={() => setTab('meds')}>💊 Ліки</button>
     </div>}
     {pid && tab === 'labs' && <Labs pid={pid} />}
+    {pid && tab === 'meds' && <Meds fam={fam} pid={pid} person={cur} />}
     {pid && (tab === 'docs' || tab === 'xray') && <>
       <button onClick={() => setAdding(true)}>📷 Додати документ</button>
       <input placeholder="🔍 Пошук за назвою чи текстом" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -375,7 +378,7 @@ async function callAnalyze(id, text) {
   const { data: { session } } = await supabase.auth.getSession();
   const r = await fetch('/api/analyze', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ id, text }) });
   const j = await r.json().catch(() => ({}));
-  return r.ok ? { category: j.category, count: j.count } : { error: j.error || 'Помилка аналізу' };
+  return r.ok ? { category: j.category, count: j.count, meds: j.meds } : { error: j.error || 'Помилка аналізу' };
 }
 
 async function prep(blob) {
@@ -601,6 +604,129 @@ function Profile({ fam, person, onClose }) {
           <div key={m.id} className="card row"><div style={{ flex: 1 }}><b>{new Date(m.measured_on).toLocaleDateString('uk-UA')}</b><div className="mut">{line(m)}</div></div>
             <button className="g" style={{ width: 'auto', margin: 0, padding: '6px 12px' }} onClick={() => delMs(m.id)}>✕</button></div>))}</>}
     </div>);
+}
+
+async function callMedInfo(text) {
+  const { data: { session } } = await supabase.auth.getSession();
+  const r = await fetch('/api/medinfo', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ text }) });
+  const j = await r.json().catch(() => ({}));
+  return r.ok ? j : { error: j.error || 'Помилка' };
+}
+
+function EncImg({ path }) {
+  const [u, setU] = useState(null);
+  useEffect(() => { let on = true; if (path) objectUrl(path).then((x) => on && setU(x)).catch(() => {}); return () => { on = false; }; }, [path]);
+  return u ? <img src={u} alt="" /> : <div className="th">💊</div>;
+}
+
+function MedForm({ fam, pid, person, kind, med, onClose }) {
+  const [f, setF] = useState({ name: med?.name || '', substance: med?.substance || '', dose: med?.dose || '', per_day: med?.per_day ?? '', times: med?.times || '', meal: med?.meal || '', days: med?.days ?? '', lifelong: !!med?.lifelong, start_date: med?.start_date || today(), doctor: med?.doctor || '', note: med?.note || '' });
+  const [photo, setPhoto] = useState(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [msg, setMsg] = useState('');
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value });
+
+  const fill = async () => {
+    setErr(''); setBusy(true);
+    try {
+      let text = f.name;
+      if (photo) {
+        const raw = await runOcr(await shrink(photo), setMsg);
+        text = anonymize(raw, person).slice(0, 3000);
+        if (!confirm(`У Google буде надіслано лише цей текст:\n\n${text.slice(0, 600)}\n\nНадіслати?`)) { setBusy(false); setMsg(''); return; }
+      }
+      if (!text.trim()) throw new Error('Введіть назву або додайте фото упаковки');
+      setMsg('Запитую ШІ…');
+      const r = await callMedInfo(text);
+      if (r.error) throw new Error(r.error);
+      setF((x) => ({ ...x, name: x.name || r.name || '', substance: r.substance || x.substance, dose: r.dose || x.dose }));
+      toast('Перевірте заповнене: ШІ може помилятись');
+    } catch (e) { setErr(e.message || 'Помилка'); }
+    setBusy(false); setMsg('');
+  };
+  const save = async () => {
+    if (!f.name.trim()) return setErr('Введіть назву ліків');
+    const times = f.times.split(/[,;\s]+/).filter(Boolean);
+    if (times.some((t) => !/^\d{1,2}:\d{2}$/.test(t))) return setErr('Години вказуйте так: 08:00, 20:00');
+    const per = f.per_day === '' ? (times.length || null) : Math.round(Number(f.per_day));
+    if (per != null && !(per >= 1 && per <= 12)) return setErr('Прийомів на день: від 1 до 12');
+    const days = f.lifelong || f.days === '' ? null : Math.round(Number(f.days));
+    if (days != null && !(days >= 1 && days <= 3650)) return setErr('Кількість днів: від 1 до 3650');
+    setBusy(true); setErr('');
+    let photo_path = med?.photo_path || null;
+    if (photo) {
+      const ph = await shrink(photo, 900);
+      photo_path = `${fam.id}/meds/${crypto.randomUUID()}.jpg.enc`;
+      const u = await supabase.storage.from('docs').upload(photo_path, await encryptBlob(vault.key, ph), { contentType: 'application/octet-stream' });
+      if (u.error) { setBusy(false); return setErr(u.error.message); }
+    }
+    const row = { name: f.name.trim(), substance: f.substance.trim() || null, dose: f.dose.trim() || null, per_day: per, times: times.map((t) => t.padStart(5, '0')).join(',') || null, meal: f.meal || null, days, lifelong: f.lifelong, start_date: f.start_date || null, doctor: f.doctor.trim() || null, note: f.note.trim() || null, photo_path };
+    const { error } = med ? await supabase.from('meds').update(row).eq('id', med.id) : await supabase.from('meds').insert({ ...row, family_id: fam.id, person_id: pid, kind });
+    setBusy(false);
+    if (error) return setErr(error.message);
+    toast('✅ Збережено'); onClose(true);
+  };
+  const finish = async () => { await supabase.from('meds').update({ active: false }).eq('id', med.id); toast('Прийом завершено'); onClose(true); };
+  const remove = async () => {
+    if (!confirm('Видалити запис?')) return;
+    if (med.photo_path) await supabase.storage.from('docs').remove([med.photo_path]);
+    await supabase.from('meds').delete().eq('id', med.id); onClose(true);
+  };
+  return (
+    <div className="ov" style={{ background: 'var(--bg)', overflow: 'auto', zIndex: 12 }}>
+      <h1>{kind === 'rx' ? 'Призначення лікаря' : 'Ліки, які приймаю'}</h1>
+      <div className="mut">Фото упаковки (необов’язково, зберігається зашифрованим)</div>
+      <input type="file" accept="image/*" onChange={(e) => setPhoto(e.target.files[0])} />
+      <input placeholder="Назва (напр. Еутирокс)" value={f.name} onChange={set('name')} />
+      <button className="g" disabled={busy} onClick={fill}>{busy ? (msg || 'Зачекайте…') : '🤖 Заповнити діючу речовину й дозу'}</button>
+      <input placeholder="Діюча речовина" value={f.substance} onChange={set('substance')} />
+      <input placeholder="Дозування (напр. 50 мкг)" value={f.dose} onChange={set('dose')} />
+      <input type="number" inputMode="numeric" placeholder="Прийомів на день" value={f.per_day} onChange={set('per_day')} />
+      <input placeholder="Години прийому: 08:00, 20:00" value={f.times} onChange={set('times')} />
+      <select value={f.meal} onChange={set('meal')}><option value="">Прийом відносно їжі не вказано</option>{MEALS.map((m) => <option key={m}>{m}</option>)}</select>
+      <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={f.lifelong} onChange={set('lifelong')} />Пожиттєво</label>
+      <input type="number" inputMode="numeric" placeholder="Кількість днів курсу" disabled={f.lifelong} value={f.days} onChange={set('days')} />
+      <div className="mut">Початок прийому</div>
+      <input type="date" value={f.start_date} onChange={set('start_date')} />
+      <input placeholder="Лікар, який призначив" value={f.doctor} onChange={set('doctor')} />
+      <input placeholder="Примітка" value={f.note} onChange={set('note')} />
+      {err && <p className="err">{err}</p>}
+      <button disabled={busy} onClick={save}>Зберегти</button>
+      {med && kind === 'own' && <button className="g" onClick={finish}>Завершити прийом</button>}
+      {med && <button className="g" onClick={remove}>🗑 Видалити</button>}
+      <button className="g" onClick={() => onClose(false)}>Скасувати</button>
+    </div>);
+}
+
+function Meds({ fam, pid, person }) {
+  const [rows, setRows] = useState(null), [form, setForm] = useState(null);
+  const load = useCallback(async () => {
+    const { data } = await supabase.from('meds').select('*').eq('person_id', pid).eq('active', true).order('created_at', { ascending: false });
+    setRows(data || []);
+  }, [pid]);
+  useEffect(() => { setRows(null); load(); }, [load]);
+  if (!rows) return <p className="c">…</p>;
+  const own = rows.filter((m) => m.kind === 'own'), rx = rows.filter((m) => m.kind === 'rx');
+  const cmp = rx.length ? compareMeds(rx, own) : [];
+  const ICON = { ok: '✅ Збігається', diff: '⚠️ Відрізняється', miss: '❌ Призначено, але не приймається', extra: '❓ Приймається без призначення' };
+  const card = (m) => (
+    <div key={m.id} className="card row" onClick={() => setForm({ kind: m.kind, med: m })}>
+      {m.kind === 'own' ? <EncImg path={m.photo_path} /> : <div className="th">📋</div>}
+      <div style={{ flex: 1 }}><b>{m.name}</b>{m.substance && <div className="mut">{m.substance}</div>}<div className="mut">{medLine(m)}</div>
+        {m.kind === 'rx' && <div className="mut">{[m.doctor, m.document_id ? 'з документа' : 'вручну'].filter(Boolean).join(' · ')}</div>}</div>
+    </div>);
+  return (<>
+    <button onClick={() => setForm({ kind: 'own' })}>＋ Додати ліки, які приймаю</button>
+    {cmp.length > 0 && <div className="card"><b>Порівняння з призначеннями</b>
+      {cmp.map((c, i) => <div key={i} style={{ marginTop: 8 }}><b>{(c.r || c.o).name}</b> · {ICON[c.s]}{c.diffs?.map((d, j) => <div key={j} className="mut">• {d}</div>)}</div>)}
+      <div className="mut" style={{ marginTop: 8 }}>Це порівняння записів у застосунку, а не медична порада. Розбіжності обговоріть із лікарем або фармацевтом.</div></div>}
+    {!rx.length && own.length > 0 && <div className="mut" style={{ marginBottom: 8 }}>Щоб порівняти з призначеннями, завантажте рецепт (категорія «Рецепти») або додайте призначення вручну.</div>}
+    <div className="mut">💊 Приймаю</div>
+    {own.map(card)}
+    {!own.length && <p className="c">Ліків ще немає</p>}
+    <div className="mut">📋 Призначено лікарем</div>
+    {rx.map(card)}
+    <button className="g" onClick={() => setForm({ kind: 'rx' })}>＋ Додати призначення вручну</button>
+    {form && <MedForm fam={fam} pid={pid} person={person} kind={form.kind} med={form.med} onClose={(ok) => { setForm(null); if (ok) load(); }} />}
+  </>);
 }
 
 function Upload({ fam, pid, person, onClose, onRefresh }) {
