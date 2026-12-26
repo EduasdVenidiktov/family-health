@@ -31,3 +31,6 @@
 
 ## Календар і фото тіла
 Виконайте `supabase/migration8.sql`. Календар: `/api/cal/<токен>.ics` (підписка для Google Календаря). Вкладка «📷 Тіло»: фото шифруються на пристрої, метадані зображення прибираються.
+
+## Нагадування (безкоштовно)
+Виконайте `supabase/migration9.sql`, потім `supabase/cron_setup.sql` (після ввімкнення pg_cron і pg_net). Канали: Telegram (бот), пошта (Gmail SMTP), ntfy. Змінні Vercel: див. `.env.example`.

@@ -273,7 +273,7 @@ function Family({ fam }) {
       <button className={tab === 'body' ? 'on' : ''} onClick={() => setTab('body')}>📷 Тіло</button>
     </div>}
     {pid && tab === 'labs' && <Labs pid={pid} />}
-    {pid && tab === 'meds' && <Meds fam={fam} pid={pid} person={cur} />}
+    {pid && tab === 'meds' && <Meds fam={fam} pid={pid} person={cur} people={people} />}
     {pid && tab === 'body' && <Body fam={fam} pid={pid} />}
     {pid && (tab === 'docs' || tab === 'xray') && <>
       <button onClick={() => setAdding(true)}>📷 Додати документ</button>
@@ -698,7 +698,7 @@ function MedForm({ fam, pid, person, kind, med, onClose }) {
     </div>);
 }
 
-function Meds({ fam, pid, person }) {
+function Meds({ fam, pid, person, people }) {
   const [rows, setRows] = useState(null), [form, setForm] = useState(null);
   const load = useCallback(async () => {
     const { data } = await supabase.from('meds').select('*').eq('person_id', pid).eq('active', true).order('created_at', { ascending: false });
@@ -727,6 +727,7 @@ function Meds({ fam, pid, person }) {
     <div className="mut">📋 Призначено лікарем</div>
     {rx.map(card)}
     <button className="g" onClick={() => setForm({ kind: 'rx' })}>＋ Додати призначення вручну</button>
+    <NotifyCard fam={fam} pid={pid} people={people} />
     <CalCard fam={fam} pid={pid} />
     {form && <MedForm fam={fam} pid={pid} person={person} kind={form.kind} med={form.med} onClose={(ok) => { setForm(null); if (ok) load(); }} />}
   </>);
@@ -756,7 +757,19 @@ function CalCard({ fam, pid }) {
       {tok && <>
         <input readOnly value={url} onFocus={(e) => e.target.select()} />
         <button className="g" onClick={copy}>📋 Скопіювати посилання</button>
-        <div className="mut">Google Календар (на комп’ютері): Інші календарі → <b>＋</b> → За URL. Оновлюється кілька разів на день. Посилання бачить кожен, у кого воно є.</div>
+        <a href={url.replace(/^https?:/, 'webcal:')}><button className="g">📲 Підписатися в календарі телефона</button></a>
+        <details style={{ margin: '8px 0' }}>
+          <summary className="mut" style={{ cursor: 'pointer' }}>Як налаштувати нагадування, щоб вони спрацьовували без запуску застосунку</summary>
+          <div className="mut" style={{ marginTop: 6 }}>
+            <p><b>Android (Google Календар)</b></p>
+            <p>1. На комп’ютері відкрийте calendar.google.com → Інші календарі → ＋ → За URL і вставте посилання. Календар з’явиться й у телефоні, якщо той синхронізується з цим самим акаунтом Google.</p>
+            <p>2. У додатку Календар: Налаштування → календар «Прийом ліків» → сповіщення за замовчуванням → додайте «У час події» (0 хв), інші приберіть. Google не бере сигнали з файлу посилання, тому цей крок обов’язковий.</p>
+            <p>3. Налаштування телефона → Додатки → Календар: сповіщення ввімкнені з високою важливістю (спливаючі), дозвіл «Будильники й нагадування» надано, батарея без обмежень. Назви пунктів залежать від моделі.</p>
+            <p><b>iPhone</b>: кнопка вище відкриє підписку в календарі. Сигнали з посилання зберігаються, а ще завдяки другому сигналу через 15 хвилин календар спитає, чи ви прийняли ліки.</p>
+            <p>Застосунок сам не може показувати вікна поверх інших програм. Це роблять системні сповіщення календаря, і вони працюють, коли застосунок закритий. Зміни в схемі прийому з’являються в Google Календарі із затримкою, бо Google оновлює підписані календарі за власним розкладом.</p>
+          </div>
+        </details>
+        <div className="mut">Посилання бачить кожен, у кого воно є.</div>
         <button className="g" style={{ marginTop: 8 }} onClick={del}>Вимкнути посилання</button></>}
     </div>);
 }
@@ -843,6 +856,70 @@ function Body({ fam, pid }) {
     {add && <BodyForm fam={fam} pid={pid} onClose={(ok) => { setAdd(false); if (ok) load(); }} />}
     {open && <BodyView r={open} onClose={(ch) => { setOpen(null); if (ch) load(); }} />}
   </>);
+}
+
+const CH = { telegram: '✈️ Telegram', email: '✉️ Пошта', ntfy: '🔔 ntfy' };
+function NotifyCard({ fam, pid, people }) {
+  const [rows, setRows] = useState(null), [mode, setMode] = useState(null), [who, setWho] = useState(pid), [email, setEmail] = useState(''), [link, setLink] = useState(null), [topic, setTopic] = useState(null);
+  const load = useCallback(async () => {
+    const { data } = await supabase.from('notify_channels').select('*').eq('family_id', fam.id).order('created_at');
+    setRows(data || []);
+  }, [fam.id]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { setWho(pid); }, [pid]);
+  if (!rows) return null;
+  const forWho = () => (who === 'all' ? null : who);
+  const nameOf = (id) => (id ? people.find((p) => p.id === id)?.name || '…' : 'усіх');
+  const done = (m) => { setMode(null); load(); toast(m); };
+  const addEmail = async () => {
+    if (!/^\S+@\S+\.\S+$/.test(email.trim())) return toast('⚠️ Невірна адреса пошти');
+    const { error } = await supabase.from('notify_channels').insert({ family_id: fam.id, person_id: forWho(), kind: 'email', address: email.trim() });
+    if (error) return toast('⚠️ ' + error.message);
+    setEmail(''); done('✅ Пошту додано');
+  };
+  const addNtfy = async () => {
+    const t = 'medkartka-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => (b % 36).toString(36)).join('');
+    const { error } = await supabase.from('notify_channels').insert({ family_id: fam.id, person_id: forWho(), kind: 'ntfy', address: t });
+    if (error) return toast('⚠️ ' + error.message);
+    setTopic(t); load();
+  };
+  const addTg = async () => {
+    if (!process.env.NEXT_PUBLIC_TG_BOT) return toast('⚠️ Telegram-бота ще не налаштовано');
+    const { data, error } = await supabase.from('tg_links').insert({ family_id: fam.id, person_id: forWho() }).select('code').single();
+    if (error) return toast('⚠️ ' + error.message);
+    setLink(`https://t.me/${process.env.NEXT_PUBLIC_TG_BOT}?start=${data.code}`);
+  };
+  const upd = async (id, patch) => { await supabase.from('notify_channels').update(patch).eq('id', id); load(); };
+  const del = async (id) => { if (confirm('Видалити канал?')) { await supabase.from('notify_channels').delete().eq('id', id); load(); } };
+  const test = async (id) => {
+    const { data: { session } } = await supabase.auth.getSession();
+    const r = await fetch('/api/notify-test', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ id }) });
+    const j = await r.json().catch(() => ({}));
+    toast(r.ok ? '✅ Тест надіслано' : '⚠️ ' + (j.error || 'Помилка'));
+  };
+  const sm = { width: 'auto', margin: 0, padding: '6px 12px' };
+  return (
+    <div className="card"><b>🔔 Нагадування про прийом ліків</b>
+      <div className="mut" style={{ margin: '4px 0 8px' }}>Приходять у вибраний канал у години прийому (за київським часом). Працюють для ліків зі вкладки «Приймаю» з заповненими годинами.</div>
+      {rows.map((c) => (
+        <div key={c.id} className="card">
+          <b>{CH[c.kind]}</b> <span className="mut">· для {nameOf(c.person_id)}</span>
+          <div className="mut">{c.kind === 'telegram' ? 'чат підключено' : c.address}</div>
+          <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={c.show_names} onChange={(e) => upd(c.id, { show_names: e.target.checked })} />Показувати імена й назви ліків у повідомленні</label>
+          <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={c.enabled} onChange={(e) => upd(c.id, { enabled: e.target.checked })} />Увімкнено</label>
+          <div className="row"><button className="g" style={sm} onClick={() => test(c.id)}>Надіслати тест</button><button className="g" style={sm} onClick={() => del(c.id)}>Видалити</button></div>
+        </div>))}
+      <div className="mut">Додати канал для:</div>
+      <select value={who} onChange={(e) => setWho(e.target.value)}><option value="all">усіх членів родини</option>{people.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+      <div className="chips">
+        <button onClick={() => { setMode('telegram'); setLink(null); addTg(); }}>✈️ Telegram</button>
+        <button onClick={() => { setMode('email'); }}>✉️ Пошта</button>
+        <button onClick={() => { setMode('ntfy'); setTopic(null); addNtfy(); }}>🔔 ntfy</button>
+      </div>
+      {mode === 'telegram' && link && <><a href={link} target="_blank" rel="noreferrer"><button>Відкрити Telegram і натиснути Start</button></a><button className="g" onClick={() => done('Оновлено')}>Я натиснув Start, оновити</button></>}
+      {mode === 'email' && <><input type="email" placeholder="Адреса пошти" value={email} onChange={(e) => setEmail(e.target.value)} /><button onClick={addEmail}>Додати</button></>}
+      {mode === 'ntfy' && topic && <div className="mut">Встановіть безкоштовний застосунок <b>ntfy</b> (Android або iPhone), натисніть «＋» і введіть тему: <b style={{ wordBreak: 'break-all' }}>{topic}</b>. Тема працює як пароль, нікому її не показуйте.</div>}
+    </div>);
 }
 
 function Upload({ fam, pid, person, onClose, onRefresh }) {
