@@ -82,7 +82,7 @@ function Vault({ fam, onChanged, children }) {
 
 
 
-async function shrink(file, max = 2000) {
+async function shrink(file, max = 2000, strip = false) {
   if (!file.type.startsWith('image/')) return file;
   try {
     const bmp = await createImageBitmap(file);
@@ -91,8 +91,8 @@ async function shrink(file, max = 2000) {
     c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
     c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
     const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.8));
-    return blob && blob.size < file.size ? new File([blob], 'doc.jpg', { type: 'image/jpeg' }) : file;
-  } catch { return file; }
+    return blob && (strip || blob.size < file.size) ? new File([blob], 'doc.jpg', { type: 'image/jpeg' }) : file;
+  } catch { if (strip) throw new Error('Не вдалося обробити фото'); return file; }
 }
 
 
@@ -270,9 +270,11 @@ function Family({ fam }) {
       <button className={tab === 'labs' ? 'on' : ''} onClick={() => setTab('labs')}>🧪 Показники</button>
       <button className={tab === 'xray' ? 'on' : ''} onClick={() => setTab('xray')}>🩻 Рентген</button>
       <button className={tab === 'meds' ? 'on' : ''} onClick={() => setTab('meds')}>💊 Ліки</button>
+      <button className={tab === 'body' ? 'on' : ''} onClick={() => setTab('body')}>📷 Тіло</button>
     </div>}
     {pid && tab === 'labs' && <Labs pid={pid} />}
     {pid && tab === 'meds' && <Meds fam={fam} pid={pid} person={cur} />}
+    {pid && tab === 'body' && <Body fam={fam} pid={pid} />}
     {pid && (tab === 'docs' || tab === 'xray') && <>
       <button onClick={() => setAdding(true)}>📷 Додати документ</button>
       <input placeholder="🔍 Пошук за назвою чи текстом" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -725,7 +727,121 @@ function Meds({ fam, pid, person }) {
     <div className="mut">📋 Призначено лікарем</div>
     {rx.map(card)}
     <button className="g" onClick={() => setForm({ kind: 'rx' })}>＋ Додати призначення вручну</button>
+    <CalCard fam={fam} pid={pid} />
     {form && <MedForm fam={fam} pid={pid} person={person} kind={form.kind} med={form.med} onClose={(ok) => { setForm(null); if (ok) load(); }} />}
+  </>);
+}
+
+function CalCard({ fam, pid }) {
+  const [tok, setTok] = useState(undefined), [names, setNames] = useState(false);
+  const load = useCallback(async () => {
+    const { data } = await supabase.from('cal_tokens').select('*').eq('person_id', pid).limit(1);
+    setTok(data?.[0] || null);
+  }, [pid]);
+  useEffect(() => { setTok(undefined); load(); }, [load]);
+  if (tok === undefined) return null;
+  const url = tok ? `${location.origin}/api/cal/${tok.token}.ics` : '';
+  const create = async () => {
+    const { error } = await supabase.from('cal_tokens').insert({ family_id: fam.id, person_id: pid, show_names: names });
+    if (error) toast('⚠️ ' + error.message); else load();
+  };
+  const setShow = async (v) => { await supabase.from('cal_tokens').update({ show_names: v }).eq('id', tok.id); load(); };
+  const del = async () => { if (confirm('Вимкнути посилання? Календар перестане оновлюватись.')) { await supabase.from('cal_tokens').delete().eq('id', tok.id); load(); } };
+  const copy = async () => { try { await navigator.clipboard.writeText(url); toast('✅ Посилання скопійовано'); } catch { prompt('Скопіюйте посилання', url); } };
+  return (
+    <div className="card"><b>📅 Календар прийому ліків</b>
+      <div className="mut" style={{ margin: '4px 0 8px' }}>Додайте посилання в Google Календар або календар телефона: години прийому з’являться як щоденні події.</div>
+      <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={tok ? tok.show_names : names} onChange={(e) => (tok ? setShow(e.target.checked) : setNames(e.target.checked))} />Показувати назви ліків у календарі</label>
+      {!tok && <button className="g" onClick={create}>Створити посилання</button>}
+      {tok && <>
+        <input readOnly value={url} onFocus={(e) => e.target.select()} />
+        <button className="g" onClick={copy}>📋 Скопіювати посилання</button>
+        <div className="mut">Google Календар (на комп’ютері): Інші календарі → <b>＋</b> → За URL. Оновлюється кілька разів на день. Посилання бачить кожен, у кого воно є.</div>
+        <button className="g" style={{ marginTop: 8 }} onClick={del}>Вимкнути посилання</button></>}
+    </div>);
+}
+
+const BODY_KINDS = ['Ушкодження', 'Укус', 'Алергія, висип', 'Родимка, пляма', 'Шов після операції', 'Інше'];
+function BodyThumb({ r }) {
+  const [u, setU] = useState(null);
+  useEffect(() => { let on = true; objectUrl(r.path + '.t').then((x) => on && setU(x)).catch(() => {}); return () => { on = false; }; }, [r.path]);
+  return u ? <img src={u} alt="" style={{ width: 72, height: 72, borderRadius: 10, objectFit: 'cover' }} /> : <div className="th" style={{ width: 72, height: 72 }}>🔒</div>;
+}
+
+function BodyForm({ fam, pid, onClose }) {
+  const [file, setFile] = useState(null), [area, setArea] = useState(''), [kind, setKind] = useState(BODY_KINDS[0]), [date, setDate] = useState(today()), [note, setNote] = useState(''), [priv, setPriv] = useState(false), [busy, setBusy] = useState(false), [err, setErr] = useState('');
+  const save = async () => {
+    if (!file) return setErr('Оберіть фото');
+    if (/heic|heif/i.test(file.type + file.name)) return setErr('Формат HEIC не підтримується. Зробіть знімок у JPEG.');
+    setBusy(true); setErr('');
+    try {
+      const full = await shrink(file, 1600, true), tb = await shrink(file, 300, true);
+      const path = `${fam.id}/body/${crypto.randomUUID()}.jpg.enc`;
+      const a = await supabase.storage.from('docs').upload(path, await encryptBlob(vault.key, full), { contentType: 'application/octet-stream' });
+      if (a.error) throw a.error;
+      await supabase.storage.from('docs').upload(path + '.t', await encryptBlob(vault.key, tb), { contentType: 'application/octet-stream' });
+      const { error } = await supabase.from('body_photos').insert({ family_id: fam.id, person_id: pid, taken_on: date || today(), area: area.trim() || null, kind, note: note.trim() || null, path, private: priv });
+      if (error) throw error;
+      toast('✅ Фото збережено'); onClose(true);
+    } catch (e) { setErr(e.message || 'Помилка'); }
+    setBusy(false);
+  };
+  return (
+    <div className="ov" style={{ background: 'var(--bg)', overflow: 'auto', zIndex: 12 }}>
+      <h1>Нове фото</h1>
+      <input type="file" accept="image/*" onChange={(e) => setFile(e.target.files[0])} />
+      <input list="areas" placeholder="Частина тіла (напр. Ліва рука)" value={area} onChange={(e) => setArea(e.target.value)} />
+      <datalist id="areas">{['Обличчя', 'Шия', 'Груди', 'Живіт', 'Спина', 'Права рука', 'Ліва рука', 'Права нога', 'Ліва нога', 'Стопа', 'Шкіра голови'].map((a) => <option key={a} value={a} />)}</datalist>
+      <select value={kind} onChange={(e) => setKind(e.target.value)}>{BODY_KINDS.map((k) => <option key={k}>{k}</option>)}</select>
+      <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+      <input placeholder="Примітка (розмір, симптоми)" value={note} onChange={(e) => setNote(e.target.value)} />
+      <label className="mut"><input type="checkbox" style={{ width: 'auto', marginRight: 8 }} checked={priv} onChange={(e) => setPriv(e.target.checked)} />Бачу лише я (інші члени родини в застосунку не побачать)</label>
+      {err && <p className="err">{err}</p>}
+      <button disabled={busy} onClick={save}>{busy ? 'Зачекайте…' : 'Зберегти'}</button>
+      <button className="g" onClick={() => onClose(false)}>Скасувати</button>
+    </div>);
+}
+
+function BodyView({ r, onClose }) {
+  const [u, setU] = useState(null), [err, setErr] = useState('');
+  useEffect(() => { objectUrl(r.path).then(setU).catch(() => setErr('Не вдалося розшифрувати')); }, [r.path]);
+  const del = async () => {
+    if (!confirm('Видалити фото?')) return;
+    const { data } = await supabase.from('body_photos').delete().eq('id', r.id).select('id');
+    if (!data?.length) return setErr('Видалити може лише автор фото');
+    await supabase.storage.from('docs').remove([r.path, r.path + '.t']);
+    onClose(true);
+  };
+  return (
+    <div className="ov" style={{ zIndex: 12 }}>
+      {u ? <img src={u} alt="" /> : <p className="c" style={{ color: '#fff' }}>{err || '…'}</p>}
+      <div style={{ color: '#fff' }}>{[r.area, r.kind, new Date(r.taken_on).toLocaleDateString('uk-UA'), r.private && '🔒 лише я'].filter(Boolean).join(' · ')}{r.note && <div>{r.note}</div>}</div>
+      {err && u && <p className="err" style={{ background: '#fff', margin: 0 }}>{err}</p>}
+      <button className="d" onClick={del}>Видалити</button>
+      <button onClick={() => onClose(false)}>Закрити</button>
+    </div>);
+}
+
+function Body({ fam, pid }) {
+  const [rows, setRows] = useState(null), [add, setAdd] = useState(false), [open, setOpen] = useState(null);
+  const load = useCallback(async () => {
+    const { data } = await supabase.from('body_photos').select('*').eq('person_id', pid).order('taken_on', { ascending: false }).order('created_at', { ascending: false });
+    setRows(data || []);
+  }, [pid]);
+  useEffect(() => { setRows(null); load(); }, [load]);
+  if (!rows) return <p className="c">…</p>;
+  const g = {};
+  rows.forEach((r) => { const k = r.area || 'Без позначки'; (g[k] = g[k] || []).push(r); });
+  return (<>
+    <div className="mut" style={{ marginBottom: 8 }}>🔒 Фото шифруються на пристрої, прибираються метадані (геолокація). ШІ ці фото не аналізує.</div>
+    <button onClick={() => setAdd(true)}>📷 Додати фото</button>
+    {!rows.length && <p className="c">Фото ще немає</p>}
+    {Object.entries(g).map(([area, list]) => (
+      <div key={area} className="card"><b>{area}</b> <span className="mut">· {list.length}</span>
+        <div className="chips" style={{ marginTop: 8 }}>{list.map((r) => (
+          <div key={r.id} onClick={() => setOpen(r)} style={{ flex: 'none', textAlign: 'center' }}><BodyThumb r={r} /><div className="mut" style={{ fontSize: 12 }}>{new Date(r.taken_on).toLocaleDateString('uk-UA')}</div></div>))}</div></div>))}
+    {add && <BodyForm fam={fam} pid={pid} onClose={(ok) => { setAdd(false); if (ok) load(); }} />}
+    {open && <BodyView r={open} onClose={(ch) => { setOpen(null); if (ch) load(); }} />}
   </>);
 }
 
